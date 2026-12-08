@@ -1,0 +1,17 @@
+apiVersion: 1
+
+datasources:
+  - name: CloudCostDB
+    type: postgres
+    uid: cloud_cost_postgres
+    url: postgres:5432          # service name resolves inside Docker network
+    database: ${PGDATABASE}
+    user: ${PGUSER}
+    secureJsonData:
+      password: ${PGPASSWORD}
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600     # PostgreSQL 16
+      timescaledb: false
+    isDefault: true
+    editable: true

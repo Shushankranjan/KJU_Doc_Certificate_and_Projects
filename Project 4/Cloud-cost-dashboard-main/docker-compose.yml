@@ -1,0 +1,62 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cloud Cost Dashboard — local dev stack
+#
+# Services:
+#   postgres  PostgreSQL 16  →  host port 5433  (avoids conflict with local PG)
+#   grafana   Grafana OSS    →  http://localhost:3000   admin / admin
+#
+# Start:   docker compose up -d
+# Stop:    docker compose down
+# Destroy: docker compose down -v   (removes volumes / data)
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: cloud_cost_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${PGDATABASE:-cloud_costs}
+      POSTGRES_USER:     ${PGUSER:-postgres}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-postgres}
+    ports:
+      - "5433:5432"          # 5433 on host → avoids clash with local Postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro,z   # optional seed SQL (z for SELinux)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-postgres} -d ${PGDATABASE:-cloud_costs}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Grafana ─────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana-oss:latest
+    container_name: cloud_cost_grafana
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER:     admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP:     "false"
+      GF_SERVER_ROOT_URL:         http://localhost:3000
+      # Pass DB creds into Grafana so the provisioning template can use them
+      PGDATABASE: ${PGDATABASE:-cloud_costs}
+      PGUSER:     ${PGUSER:-postgres}
+      PGPASSWORD: ${PGPASSWORD:-postgres}
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro,z
+
+volumes:
+  postgres_data:
+  grafana_data:
