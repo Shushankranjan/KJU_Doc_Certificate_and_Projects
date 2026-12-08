@@ -1,0 +1,196 @@
+{
+  "session_id": "sess_demo_003",
+  "version": 1,
+  "constraints": {
+    "traffic_profile": "very_high",
+    "data_type": "relational",
+    "latency_sensitivity": "standard",
+    "compliance": [],
+    "budget_tier": "standard",
+    "region": "us-east-1",
+    "extracted_facts": [
+      "Headless e-commerce storefront for a fashion brand",
+      "Normal traffic is modest; flash sales produce 50x spikes",
+      "Payments processed via Stripe (Stripe handles PCI scope)",
+      "Must survive Black Friday — no degraded checkout experience",
+      "Budget around $1,000/month baseline"
+    ],
+    "ambiguities": [
+      "Assumed inventory is managed in-house, not via a third-party PIM",
+      "Assumed Stripe handles all PCI scope — no raw card data stored",
+      "Assumed 50x traffic spike lasts 1-4 hours, not sustained for days"
+    ]
+  },
+  "options": [
+    {
+      "id": "opt-container-flash",
+      "name": "Elastic Fargate + Redis Stock Lock",
+      "paradigm": "container",
+      "summary": "ECS Fargate with aggressive autoscaling, ElastiCache Redis for atomic inventory operations, and Aurora PostgreSQL Serverless v2 for the order database.",
+      "services": [
+        { "name": "Amazon CloudFront", "role": "CDN for storefront assets — cache-first with Origin Shield", "category": "cdn" },
+        { "name": "AWS WAF", "role": "Bot shield and rate limiting during flash sales", "category": "security" },
+        { "name": "Application Load Balancer", "role": "TLS termination and routing to storefront and checkout services", "category": "networking" },
+        { "name": "Amazon ECS Fargate", "role": "Storefront and Checkout API containers, autoscale on CPU + SQS depth", "category": "compute" },
+        { "name": "Amazon ElastiCache Redis", "role": "Atomic stock decrement (DECRBY) and session store — survives sudden 50x load", "category": "database" },
+        { "name": "Amazon SQS", "role": "Order ingestion buffer — smooths checkout bursts into Aurora writes", "category": "integration" },
+        { "name": "Aurora PostgreSQL Serverless v2", "role": "Order processing, product catalog, user data — scales ACUs automatically", "category": "database" },
+        { "name": "Amazon S3", "role": "Product images and static assets", "category": "storage" }
+      ],
+      "rationale": "The hardest problem in flash-sale e-commerce is atomic inventory: two users cannot buy the last item. Redis DECRBY on the stock counter is the proven solution — it is O(1) and survives 50x load without locking a SQL row. SQS buffers the order writes so Aurora Serverless v2 ACUs can ramp up without losing orders. CloudFront + WAF absorb bot traffic before it reaches the origin.",
+      "tradeoffs": {
+        "pros": [
+          "Redis atomic DECRBY prevents overselling under any load",
+          "SQS decouples checkout from database writes — zero order loss during spikes",
+          "Aurora Serverless v2 scales ACUs automatically, no capacity planning",
+          "Familiar Docker stack — easy to hire for and debug in production"
+        ],
+        "cons": [
+          "Two data stores to keep in sync (Redis stock count + Aurora order record)",
+          "Redis is a single point of failure if Multi-AZ is not enabled",
+          "More complex deployment than pure serverless",
+          "Cold containers during spike ramp-up add 30-60s to autoscaling latency"
+        ],
+        "best_when": "You need proven, debuggable stock management under extreme burst with a team that knows containers."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 350,
+        "total_high": 800,
+        "breakdown": [
+          { "category": "compute", "low": 150, "high": 350, "notes": "ECS Fargate tasks (2 normal, up to 20 during flash sale)" },
+          { "category": "database", "low": 100, "high": 220, "notes": "Aurora Serverless v2 (2-16 ACUs) + Redis r7g.large Multi-AZ" },
+          { "category": "networking", "low": 50, "high": 120, "notes": "ALB + CloudFront + data transfer during sale events" },
+          { "category": "integration", "low": 20, "high": 50, "notes": "SQS messages during flash sales" },
+          { "category": "storage", "low": 10, "high": 30, "notes": "S3 product images + CloudFront origin" },
+          { "category": "security", "low": 20, "high": 30, "notes": "WAF with bot control rules" }
+        ],
+        "assumptions": [
+          "2 baseline Fargate tasks scaling to 20 during 4-hour flash sales",
+          "Aurora min 2 ACUs (steady state), max 16 ACUs (flash sale)",
+          "Redis r7g.large Multi-AZ for HA — required for atomic stock correctness"
+        ]
+      },
+      "operational_complexity": "medium",
+      "scalability_ceiling": "~10,000 concurrent checkouts before Redis cluster mode is needed; Aurora can scale to 128 ACUs",
+      "security_posture": "Stripe handles PCI scope; WAF bot shield; Redis and Aurora in private subnets; no raw card data stored",
+      "time_to_deploy": "3-4 weeks"
+    },
+    {
+      "id": "opt-serverless-flash",
+      "name": "Serverless + SQS Queue Buffer",
+      "paradigm": "serverless",
+      "summary": "Lambda-based checkout with SQS queue buffer and DynamoDB for atomic inventory counters. Scales to zero between sales, unlimited scale during them.",
+      "services": [
+        { "name": "Amazon CloudFront", "role": "Storefront CDN with S3 origin for static Next.js site", "category": "cdn" },
+        { "name": "Amazon API Gateway (HTTP)", "role": "Checkout API entry point with throttling per customer", "category": "integration" },
+        { "name": "AWS Lambda", "role": "Checkout handler — validates cart, checks stock, enqueues order", "category": "compute" },
+        { "name": "Amazon DynamoDB", "role": "Inventory counters with conditional writes (atomic decrement) and order store", "category": "database" },
+        { "name": "Amazon SQS", "role": "Order processing queue — Lambda consumer writes confirmed orders to RDS", "category": "integration" },
+        { "name": "Amazon RDS PostgreSQL", "role": "Order fulfillment database (shipped, returned, refunded states)", "category": "database" },
+        { "name": "Amazon S3", "role": "Product images and static storefront files", "category": "storage" }
+      ],
+      "rationale": "DynamoDB conditional writes enable atomic stock decrements without a separate Redis instance. Lambda scales instantly with no container warm-up delay, handling flash-sale burst in seconds rather than minutes. Zero idle costs between events.",
+      "tradeoffs": {
+        "pros": [
+          "Lambda scales from 0 to thousands of concurrent executions in seconds — no warm-up wait",
+          "No always-on compute cost between flash sales",
+          "DynamoDB conditional expressions handle stock atomicity without Redis"
+        ],
+        "cons": [
+          "DynamoDB data modeling complexity — relational orders + atomic inventory in NoSQL requires upfront discipline",
+          "Cold starts under sudden burst before provisioned concurrency warms up",
+          "Two databases (DynamoDB + RDS) adds operational surface area",
+          "Deeper AWS lock-in than the container option"
+        ],
+        "best_when": "Flash sales are infrequent, you want zero idle costs, and your team is comfortable with DynamoDB access patterns."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 180,
+        "total_high": 500,
+        "breakdown": [
+          { "category": "compute", "low": 20, "high": 100, "notes": "Lambda invocations — near $0 between sales, spikes during events" },
+          { "category": "database", "low": 80, "high": 200, "notes": "DynamoDB on-demand (burst) + RDS db.t4g.medium" },
+          { "category": "networking", "low": 50, "high": 120, "notes": "API Gateway + CloudFront" },
+          { "category": "integration", "low": 20, "high": 60, "notes": "SQS messages during flash sale events" },
+          { "category": "storage", "low": 10, "high": 20, "notes": "S3" }
+        ],
+        "assumptions": [
+          "12 flash sales/year, 4 hours each with 50x peak",
+          "DynamoDB on-demand pricing during spikes",
+          "RDS db.t4g.medium always-on for order processing"
+        ]
+      },
+      "operational_complexity": "medium",
+      "scalability_ceiling": "15,000 concurrent Lambda executions (default account limit, raise via support ticket); DynamoDB effectively unlimited",
+      "security_posture": "No servers to patch; Stripe handles PCI; IAM-scoped Lambda roles; no databases in public subnets",
+      "time_to_deploy": "3 weeks"
+    },
+    {
+      "id": "opt-eks-keda",
+      "name": "EKS + KEDA Event-Driven Scaling",
+      "paradigm": "hybrid",
+      "summary": "Amazon EKS with KEDA for event-driven Kubernetes autoscaling based on SQS queue depth. Maximum control, Kubernetes-native portability.",
+      "services": [
+        { "name": "Amazon CloudFront", "role": "CDN and WAF integration for storefront assets", "category": "cdn" },
+        { "name": "AWS WAF", "role": "Layer 7 protection and bot mitigation", "category": "security" },
+        { "name": "Amazon EKS", "role": "Kubernetes cluster with managed control plane", "category": "compute" },
+        { "name": "KEDA", "role": "Kubernetes-native event-driven autoscaler — scales pods on SQS queue depth", "category": "compute" },
+        { "name": "Amazon SQS", "role": "Order ingestion queue; KEDA scales checkout pods based on message depth", "category": "integration" },
+        { "name": "Amazon ElastiCache Redis", "role": "Atomic stock lock and session cache", "category": "database" },
+        { "name": "Aurora PostgreSQL", "role": "Primary order and catalog database", "category": "database" },
+        { "name": "Amazon S3", "role": "Assets and product images", "category": "storage" }
+      ],
+      "rationale": "KEDA scales pods directly from SQS queue depth, providing faster and more precise scaling than CPU-based Fargate autoscaling. Best for teams that already operate Kubernetes or plan to run multiple services on shared cluster infrastructure.",
+      "tradeoffs": {
+        "pros": [
+          "KEDA queue-depth scaling reacts faster than CPU-based autoscaling",
+          "Kubernetes workload portability — not tied to ECS APIs",
+          "Shared cluster reduces cost when running multiple services on the same nodes",
+          "Fine-grained resource requests and limits per pod"
+        ],
+        "cons": [
+          "Highest operational complexity — requires Kubernetes and KEDA expertise",
+          "EKS control plane + managed node groups have higher baseline cost than Fargate",
+          "KEDA is an additional component to operate and upgrade",
+          "Significant overkill for a single storefront service"
+        ],
+        "best_when": "You already run Kubernetes in production, have platform engineering capacity, and want precise event-driven scaling with workload portability."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 500,
+        "total_high": 1100,
+        "breakdown": [
+          { "category": "compute", "low": 250, "high": 600, "notes": "EKS control plane ($73/mo) + EC2 m7g.large node groups" },
+          { "category": "database", "low": 150, "high": 280, "notes": "Aurora + ElastiCache Redis r7g.large Multi-AZ" },
+          { "category": "networking", "low": 60, "high": 140, "notes": "NLB + CloudFront + data transfer" },
+          { "category": "integration", "low": 20, "high": 50, "notes": "SQS" },
+          { "category": "storage", "low": 10, "high": 20, "notes": "S3 + EBS volumes" },
+          { "category": "security", "low": 10, "high": 10, "notes": "WAF" }
+        ],
+        "assumptions": [
+          "2 m7g.large node group instances baseline, scaling to 6 during flash sales",
+          "EKS control plane always-on ($73/month)",
+          "Aurora + Redis always-on for HA"
+        ]
+      },
+      "operational_complexity": "high",
+      "scalability_ceiling": "Kubernetes node group ceiling (raise quota via support); practically unlimited with Cluster Autoscaler enabled",
+      "security_posture": "RBAC-controlled pods; private node groups; WAF on CloudFront; Stripe handles PCI; network policies isolate storefront from checkout",
+      "time_to_deploy": "5-6 weeks"
+    }
+  ],
+  "recommendation": {
+    "selected_option_id": "opt-container-flash",
+    "rationale": "Flash-sale e-commerce has one hard requirement: atomic stock management under extreme burst. Redis DECRBY is the industry-standard solution — it is O(1), survives 50x load, and prevents overselling without row-level SQL locking. SQS + Aurora Serverless v2 absorb the write burst while Aurora ACUs ramp up. The serverless option's DynamoDB conditional writes are technically sound but require NoSQL modeling discipline that most e-commerce teams lack, and mixing DynamoDB with RDS for orders adds dual-database complexity. EKS is overkill for a single storefront — the platform engineering overhead isn't justified at a ~$1k/month budget when Fargate delivers the same container portability.",
+    "why_not_others": [
+      {
+        "option_id": "opt-serverless-flash",
+        "reason": "DynamoDB conditional writes work for stock atomicity, but blending DynamoDB (inventory) with RDS (orders) creates a dual-database operational burden. Lambda cold starts under sudden 50x burst can be worse than container autoscaling latency because containers warm up proactively in the background while Lambda cold starts block live requests."
+      },
+      {
+        "option_id": "opt-eks-keda",
+        "reason": "EKS control plane adds $73/month fixed cost and requires Kubernetes expertise your team may not have. KEDA is excellent technology but adds another component to operate and keep up to date. For a single storefront application, Fargate removes cluster management while delivering the same container portability story at lower cost."
+      }
+    ]
+  }
+}

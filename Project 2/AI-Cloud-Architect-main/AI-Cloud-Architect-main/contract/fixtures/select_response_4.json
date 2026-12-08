@@ -1,0 +1,87 @@
+{
+  "session_id": "sess_demo_004",
+  "selected_option_id": "opt-fargate-hipaa",
+  "diagram": {
+    "title": "Fargate HIPAA-Hardened — Patient & Doctor Health Platform",
+    "mermaid_source": "flowchart TB\n    Patient((\"Patient App\"))\n    Doctor((\"Doctor Portal\"))\n\n    subgraph Edge[\"Edge Layer\"]\n        WAF[\"AWS WAF<br/>OWASP Rules\"]\n        CF[\"CloudFront CDN<br/>TLS 1.3\"]\n    end\n\n    COG[\"Amazon Cognito<br/>MFA Auth\"]\n\n    subgraph VPC[\"Isolated VPC — us-east-1\"]\n        ALB[\"Internal Application Load Balancer\"]\n        subgraph Private[\"Private Subnets\"]\n            PAT[\"Patient API<br/>ECS Fargate\"]\n            DOC[\"Doctor API<br/>ECS Fargate\"]\n            RDS[(\"RDS PostgreSQL<br/>Multi-AZ KMS CMK\")]\n            S3MED[(\"S3 Medical Records<br/>KMS + Object Lock\")]\n        end\n    end\n\n    KMS[\"AWS KMS<br/>Customer-Managed Key\"]\n    CT[\"CloudTrail Lake<br/>Immutable Audit Log\"]\n\n    Patient --> WAF --> CF\n    Doctor --> WAF --> CF\n    Patient -.->|\"MFA\"| COG\n    Doctor -.->|\"MFA\"| COG\n    COG -.->|\"Token Validation\"| ALB\n    CF --> ALB\n    ALB --> PAT\n    ALB --> DOC\n    PAT --> RDS\n    DOC --> RDS\n    PAT --> S3MED\n    DOC --> S3MED\n    RDS -.->|\"Encrypted by\"| KMS\n    S3MED -.->|\"Encrypted by\"| KMS\n    PAT -.->|\"PHI Audit\"| CT\n    DOC -.->|\"PHI Audit\"| CT"
+  },
+  "analysis": {
+    "cost": {
+      "monthly_estimate_usd": {
+        "total_low": 320,
+        "total_high": 580,
+        "breakdown": [
+          { "category": "compute", "low": 110, "high": 200, "notes": "2 Fargate tasks 1 vCPU/2GB (patient API + doctor API)" },
+          { "category": "database", "low": 130, "high": 220, "notes": "RDS db.t4g.large Multi-AZ, 100GB encrypted storage" },
+          { "category": "storage", "low": 20, "high": 50, "notes": "S3 medical records + Object Lock + KMS" },
+          { "category": "security", "low": 30, "high": 60, "notes": "WAF + KMS CMK API calls + CloudTrail Lake ingestion" },
+          { "category": "networking", "low": 20, "high": 40, "notes": "ALB + CloudFront + PrivateLink for AWS services" },
+          { "category": "auth", "low": 10, "high": 10, "notes": "Cognito MAU (20k) + advanced security features" }
+        ],
+        "assumptions": [
+          "2 always-on Fargate tasks for high availability",
+          "RDS Multi-AZ mandatory to satisfy HIPAA availability requirements",
+          "AWS BAA in place",
+          "CloudTrail Lake 90-day queryable retention"
+        ]
+      },
+      "notes": [
+        "RDS Multi-AZ is the largest cost item — required for HIPAA; single-AZ saves ~$65/month but risks a 60-90s failover window",
+        "KMS CMK API call costs scale linearly with PHI reads — cache decrypted data in memory where safe",
+        "At 100k users expect $600-1,200/month — mostly RDS read replica and additional Fargate tasks"
+      ]
+    },
+    "security": {
+      "posture": "HIPAA-eligible AWS services only. All PHI encrypted at rest with customer-managed KMS CMK and in transit with TLS 1.3. MFA enforced via Cognito for both patient and doctor pools. No compute or databases are publicly reachable — only CloudFront and WAF are internet-facing. CloudTrail Lake provides an immutable queryable audit log for breach notification within the HIPAA 60-day disclosure window.",
+      "risks": [
+        {
+          "severity": "high",
+          "description": "PHI stored outside us-east-1 (e.g. accidental cross-region replication) would violate data residency expectations and complicate HIPAA analysis",
+          "mitigation": "Use AWS Organizations SCPs to deny all storage and compute outside us-east-1; pin all IaC modules to the region"
+        },
+        {
+          "severity": "high",
+          "description": "Session token theft — a stolen JWT allows PHI access until expiry",
+          "mitigation": "Set Cognito token expiry to 15 minutes (access token) with refresh token rotation; invalidate tokens on logout via Cognito global sign-out"
+        },
+        {
+          "severity": "medium",
+          "description": "Doctor can query PHI for any patient — no row-level access control by default",
+          "mitigation": "Implement application-level patient-doctor assignment table; enforce in every API query before returning PHI"
+        },
+        {
+          "severity": "medium",
+          "description": "S3 medical records accessible to any service with the Fargate task role",
+          "mitigation": "Scope S3 bucket policy to specific Fargate task role ARNs; use separate roles for patient API and doctor API with different S3 prefixes"
+        },
+        {
+          "severity": "low",
+          "description": "CloudTrail Lake logs are immutable but could be expensive to query at scale",
+          "mitigation": "Set a 90-day query retention window; archive older logs to S3 Glacier with Athena for ad-hoc breach queries"
+        }
+      ],
+      "compliance_notes": [
+        "HIPAA: Sign AWS BAA before storing any PHI — available via AWS Console under Account Settings",
+        "HIPAA: Implement right-of-access API (patient can download their own records within 30 days of request)",
+        "HIPAA: Breach notification within 60 days — CloudTrail Lake SQL queries accelerate the affected-record count",
+        "HIPAA: Business associate agreements required with any third-party service receiving PHI (e.g. email provider for patient notifications)",
+        "HIPAA: Automatic session logout after 15 minutes of inactivity required for unattended terminals (doctor portal)"
+      ]
+    },
+    "scalability": {
+      "bottlenecks": [
+        "RDS single primary writer — the first ceiling at ~5,000 concurrent write transactions/second",
+        "KMS CMK decrypt API calls — each PHI read decrypts; high read volume may hit KMS request rate limits",
+        "Cognito Advanced Security add-on adds latency to token validation — benchmark at 20k MAU"
+      ],
+      "strategy": "Scale stateless Fargate tasks horizontally first. Add RDS read replicas for doctor dashboard queries (read-heavy) before considering sharding. Cache decrypted PHI in memory within the Fargate task for the duration of a single request.",
+      "mechanisms": [
+        "ECS service autoscaling on CPU target (60%) and request count per target",
+        "RDS read replicas for doctor's patient-list and report dashboard queries",
+        "CloudFront caches non-PHI assets (app shell, static resources) to reduce origin load",
+        "KMS request rate limit is 5,500/second per region — monitor and request increase if needed"
+      ],
+      "ceiling": "~100,000 users before RDS read replicas are required; Fargate autoscaling handles 10x traffic spikes within 2-3 minutes"
+    }
+  }
+}

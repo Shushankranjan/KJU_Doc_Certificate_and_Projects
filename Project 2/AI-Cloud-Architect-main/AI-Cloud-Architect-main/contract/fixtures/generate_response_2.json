@@ -1,0 +1,185 @@
+{
+  "session_id": "sess_demo_002",
+  "version": 1,
+  "constraints": {
+    "traffic_profile": "high",
+    "data_type": "document",
+    "latency_sensitivity": "real_time",
+    "compliance": [],
+    "budget_tier": "lean",
+    "region": "us-east-1",
+    "extracted_facts": [
+      "Public REST API for currency conversion",
+      "10k-50k requests/day initially, growing 10x in a year",
+      "Latency must stay under 100ms globally",
+      "No user accounts, no sensitive data",
+      "Cost must stay lean"
+    ],
+    "ambiguities": [
+      "Assumed exchange rates are fetched from a third-party provider on a schedule (hourly)",
+      "Assumed 'globally' means multi-region CDN edge, not full multi-region active-active backend",
+      "Assumed read-heavy workload (rate lookups >> currency pair writes)"
+    ]
+  },
+  "options": [
+    {
+      "id": "opt-edge-native",
+      "name": "Edge-Native Serverless",
+      "paradigm": "serverless",
+      "summary": "CloudFront + API Gateway + Lambda with DynamoDB. Rate data cached at the edge — sub-50ms globally with zero origin hits on cache hits.",
+      "services": [
+        { "name": "Amazon CloudFront", "role": "CDN with 60-second TTL caching for conversion responses", "category": "cdn" },
+        { "name": "AWS WAF", "role": "Rate limiting and bot protection at the edge", "category": "security" },
+        { "name": "Amazon API Gateway (HTTP)", "role": "API entry point, usage plans, and throttling per API key", "category": "integration" },
+        { "name": "AWS Lambda", "role": "FX conversion logic, schema validation, and rate lookups", "category": "compute" },
+        { "name": "Amazon DynamoDB", "role": "Currency rate store with on-demand capacity and TTL-based expiry", "category": "database" },
+        { "name": "Amazon EventBridge Scheduler", "role": "Hourly trigger for rate sync job", "category": "integration" },
+        { "name": "AWS Lambda (Sync)", "role": "Polls FX data provider and writes fresh rates to DynamoDB", "category": "compute" }
+      ],
+      "rationale": "For a read-heavy API that must stay under 100ms, caching at CloudFront's 400+ PoPs is the most reliable way to guarantee sub-50ms responses globally. DynamoDB handles hourly rate updates with zero capacity planning. WAF at the edge blocks API abuse before it reaches Lambda.",
+      "tradeoffs": {
+        "pros": [
+          "Sub-50ms p99 for cached rate lookups — cache hit rate >90% at steady state",
+          "Zero servers, pay-per-request, cheapest option at this volume",
+          "Scales to 10x traffic with zero config changes",
+          "WAF rate limiting prevents API key abuse at the edge"
+        ],
+        "cons": [
+          "Cache invalidation delay: stale rates up to 60 seconds",
+          "Lambda cold starts (100-500ms) on first request after idle period",
+          "DynamoDB query patterns for currency pairs need upfront schema design",
+          "No persistent connection pooling between invocations"
+        ],
+        "best_when": "Read-heavy public API where response cacheability is high and you want lean ops with no servers to manage."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 15,
+        "total_high": 55,
+        "breakdown": [
+          { "category": "compute", "low": 5, "high": 20, "notes": "Lambda invocations + GB-seconds at 50k req/day" },
+          { "category": "database", "low": 3, "high": 10, "notes": "DynamoDB on-demand, ~170 currency pairs" },
+          { "category": "networking", "low": 5, "high": 20, "notes": "API Gateway HTTP + CloudFront data transfer" },
+          { "category": "security", "low": 2, "high": 5, "notes": "WAF web ACL + managed rules" }
+        ],
+        "assumptions": [
+          "50k requests/day, ~90% CloudFront cache hit rate",
+          "DynamoDB on-demand, ~200 rate write operations/hour",
+          "Lambda 128MB, avg 20ms execution time"
+        ]
+      },
+      "operational_complexity": "low",
+      "scalability_ceiling": "Effectively unlimited horizontally; DynamoDB and Lambda scale on demand, CloudFront handles millions of requests per second",
+      "security_posture": "No user data to protect; WAF rate limiting at edge, API key usage plans, IAM-scoped Lambda roles",
+      "time_to_deploy": "1-2 weeks"
+    },
+    {
+      "id": "opt-serverless-redis",
+      "name": "Serverless API + Redis Cache",
+      "paradigm": "serverless",
+      "summary": "API Gateway + Lambda with ElastiCache Redis for sub-millisecond in-memory rate caching. No CDN edge caching — single-region.",
+      "services": [
+        { "name": "Amazon API Gateway (HTTP)", "role": "API entry point with usage plans and throttling", "category": "integration" },
+        { "name": "AWS Lambda", "role": "FX conversion logic inside VPC", "category": "compute" },
+        { "name": "Amazon ElastiCache Redis", "role": "In-memory rate cache, 1ms reads, 5-minute TTL", "category": "database" },
+        { "name": "Amazon DynamoDB", "role": "Durable rate store and audit log", "category": "database" },
+        { "name": "Amazon EventBridge Scheduler", "role": "Rate sync trigger every 5 minutes", "category": "integration" }
+      ],
+      "rationale": "Redis in-memory cache gives sub-millisecond rate lookups without CloudFront complexity. Best for single-region deployments where the client base is geographically concentrated.",
+      "tradeoffs": {
+        "pros": [
+          "Sub-millisecond rate lookups from Redis in-memory cache",
+          "Still fully managed, no servers to patch",
+          "Instant cache invalidation — no 60-second stale window"
+        ],
+        "cons": [
+          "Single-region: 200-400ms round trip latency for clients outside us-east-1",
+          "Lambda cold starts inside VPC are slower (1-2s warm-up)",
+          "Redis is a persistent monthly cost (~$30) even at zero traffic",
+          "More complex VPC networking — Lambda in VPC with private Redis subnet"
+        ],
+        "best_when": "Your API consumers are geographically concentrated in one region and you need instant cache invalidation without CDN complexity."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 50,
+        "total_high": 120,
+        "breakdown": [
+          { "category": "compute", "low": 5, "high": 20, "notes": "Lambda invocations" },
+          { "category": "database", "low": 30, "high": 60, "notes": "ElastiCache cache.t4g.small + DynamoDB on-demand" },
+          { "category": "networking", "low": 10, "high": 30, "notes": "API Gateway + data transfer" },
+          { "category": "security", "low": 5, "high": 10, "notes": "WAF" }
+        ],
+        "assumptions": [
+          "Single region (us-east-1)",
+          "cache.t4g.small Redis, always-on",
+          "50k requests/day"
+        ]
+      },
+      "operational_complexity": "medium",
+      "scalability_ceiling": "~5 million requests/day before Redis needs cluster mode; Lambda scales automatically",
+      "security_posture": "Lambda in VPC with private Redis; no public database exposure; API keys enforced",
+      "time_to_deploy": "2 weeks"
+    },
+    {
+      "id": "opt-container-api",
+      "name": "Container API on Fargate",
+      "paradigm": "container",
+      "summary": "Dockerized API on ECS Fargate with ElastiCache Redis. Persistent connections, no cold starts, predictable latency.",
+      "services": [
+        { "name": "Amazon CloudFront", "role": "CDN edge caching for high-volume identical requests", "category": "cdn" },
+        { "name": "Application Load Balancer", "role": "TLS termination and routing to containers", "category": "networking" },
+        { "name": "Amazon ECS Fargate", "role": "Long-running API containers with persistent Redis connection pools", "category": "compute" },
+        { "name": "Amazon ElastiCache Redis", "role": "Shared in-memory rate cache across all containers", "category": "database" },
+        { "name": "Amazon DynamoDB", "role": "Durable persistence for rate history", "category": "database" },
+        { "name": "Amazon EventBridge Scheduler", "role": "Rate sync trigger", "category": "integration" }
+      ],
+      "rationale": "Containers with persistent Redis connections eliminate Lambda cold starts and VPC warm-up issues. Best when you want consistent low-latency without worrying about cold starts at all.",
+      "tradeoffs": {
+        "pros": [
+          "Zero cold starts — persistent containers with warm connection pools",
+          "Easier to debug than Lambda; structured logs, profiling, tracing work naturally",
+          "Familiar HTTP server model — any engineer can maintain and extend it"
+        ],
+        "cons": [
+          "Higher baseline cost (Fargate + ALB always-on even at zero traffic)",
+          "More infrastructure to configure (task definitions, service autoscaling, security groups)",
+          "Overkill for a simple rate-lookup API with no stateful logic"
+        ],
+        "best_when": "You want predictable performance, your team is comfortable with containers, and you plan to extend the API with more complex business logic over time."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 130,
+        "total_high": 280,
+        "breakdown": [
+          { "category": "compute", "low": 70, "high": 130, "notes": "2 Fargate tasks 0.5 vCPU/1GB 24/7" },
+          { "category": "database", "low": 30, "high": 60, "notes": "ElastiCache + DynamoDB" },
+          { "category": "networking", "low": 20, "high": 60, "notes": "ALB + CloudFront + data transfer" },
+          { "category": "security", "low": 5, "high": 15, "notes": "WAF on CloudFront" },
+          { "category": "cdn", "low": 5, "high": 15, "notes": "CloudFront requests" }
+        ],
+        "assumptions": [
+          "2 always-on Fargate tasks for availability",
+          "ElastiCache cache.t4g.micro",
+          "50k-500k requests/day"
+        ]
+      },
+      "operational_complexity": "medium",
+      "scalability_ceiling": "~50k RPS before ALB or Redis becomes a bottleneck; ECS autoscaling handles container count automatically",
+      "security_posture": "Private subnet containers; ALB-only public ingress; WAF on CloudFront; no exposed databases",
+      "time_to_deploy": "2-3 weeks"
+    }
+  ],
+  "recommendation": {
+    "selected_option_id": "opt-edge-native",
+    "rationale": "A sub-100ms latency requirement globally combined with read-heavy cacheable responses points squarely at CloudFront edge caching. At 50k requests/day with a 90%+ cache hit rate, the origin Lambda gets fewer than 5k real invocations/day — keeping costs well under $55/month. DynamoDB handles the write pattern (hourly rate refresh) trivially. The serverless + Redis option adds a persistent Redis cost and single-region latency that breaks the 100ms SLA for clients outside us-east-1. The container option adds $130-280/month in baseline infrastructure for a simple stateless rate-lookup API that has no cold start sensitivity because CDN caching absorbs all the variance.",
+    "why_not_others": [
+      {
+        "option_id": "opt-serverless-redis",
+        "reason": "Redis adds $30+/month baseline cost and VPC Lambda cold-start penalty (1-2s), while delivering worse global latency than a CDN edge cache. Only justified if you need instant cache invalidation with propagation in <1 second — with hourly FX rate updates that is not needed here."
+      },
+      {
+        "option_id": "opt-container-api",
+        "reason": "Containers add $130-280/month in baseline infrastructure for a simple stateless API that handles rate lookups. No persistent connections or complex session state means containers offer no advantage over Lambda for this workload at this scale."
+      }
+    ]
+  }
+}

@@ -1,0 +1,199 @@
+{
+  "session_id": "sess_demo_004",
+  "version": 1,
+  "constraints": {
+    "traffic_profile": "medium",
+    "data_type": "mixed",
+    "latency_sensitivity": "standard",
+    "compliance": ["hipaa"],
+    "budget_tier": "standard",
+    "region": "us-east-1",
+    "extracted_facts": [
+      "Mobile app where patients log symptoms and share reports with doctors",
+      "US market, HIPAA compliance required",
+      "20,000 users expected in year one",
+      "Data is highly sensitive — PHI (Protected Health Information)",
+      "Must be fully auditable: access logs, data lineage, breach notification"
+    ],
+    "ambiguities": [
+      "Assumed AWS BAA (Business Associate Agreement) will be signed before any PHI is stored",
+      "Assumed doctors access via web portal, patients via mobile app",
+      "Assumed no real-time video or audio (telemedicine) in v1",
+      "Assumed FHIR-compatible API is a future goal, not a v1 requirement"
+    ]
+  },
+  "options": [
+    {
+      "id": "opt-fargate-hipaa",
+      "name": "Fargate Container (HIPAA Hardened)",
+      "paradigm": "container",
+      "summary": "ECS Fargate in isolated VPC with RDS PostgreSQL Multi-AZ, all PHI encrypted with customer-managed KMS keys, and CloudTrail Lake for immutable audit logs.",
+      "services": [
+        { "name": "AWS WAF", "role": "OWASP managed rules + rate limiting on all API traffic", "category": "security" },
+        { "name": "Amazon CloudFront", "role": "TLS 1.3 termination and DDoS protection for patient and doctor portals", "category": "cdn" },
+        { "name": "Amazon Cognito", "role": "HIPAA-eligible MFA authentication; separate user pools for patients and doctors", "category": "auth" },
+        { "name": "Application Load Balancer", "role": "Internal ALB in private subnet — not directly internet-facing", "category": "networking" },
+        { "name": "Amazon ECS Fargate", "role": "Patient API and Doctor API containers in private VPC subnets", "category": "compute" },
+        { "name": "Amazon RDS PostgreSQL Multi-AZ", "role": "PHI datastore — encrypted at rest with KMS CMK, automated backups with 35-day retention", "category": "database" },
+        { "name": "Amazon S3 (Medical Records)", "role": "Symptom logs, PDFs, lab reports — KMS encrypted with Object Lock for WORM compliance", "category": "storage" },
+        { "name": "AWS KMS (CMK)", "role": "Customer-managed encryption key for RDS, S3, CloudWatch Logs", "category": "security" },
+        { "name": "AWS CloudTrail Lake", "role": "Immutable, queryable audit log of all PHI access and API calls", "category": "monitoring" }
+      ],
+      "rationale": "HIPAA requires encryption at rest and in transit, audit controls, and access management. Fargate in private VPC subnets provides the network isolation HIPAA demands without the OS-patching burden of EC2. Cognito (HIPAA-eligible with BAA) handles MFA. CloudTrail Lake provides the immutable audit trail for right-of-access and breach notification requirements. Customer-managed KMS keys give evidence of encryption control for auditors.",
+      "tradeoffs": {
+        "pros": [
+          "Network isolation satisfies HIPAA technical safeguards without OS management overhead",
+          "Cognito MFA + separate patient/doctor pools enforce minimum necessary access",
+          "CloudTrail Lake queryable SQL audit log makes breach investigations fast",
+          "RDS automated backups + Multi-AZ satisfy HIPAA availability and backup requirements",
+          "No server patching — Fargate is fully managed compute"
+        ],
+        "cons": [
+          "Higher baseline cost than serverless due to always-on containers and RDS",
+          "Cognito requires careful configuration to meet HIPAA session timeout requirements",
+          "Must sign AWS BAA before storing any PHI — allow 1-2 weeks for contract process"
+        ],
+        "best_when": "You need proven HIPAA compliance with minimal ops burden and a relational data model (patient-doctor-symptom relationships map naturally to PostgreSQL foreign keys)."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 320,
+        "total_high": 580,
+        "breakdown": [
+          { "category": "compute", "low": 110, "high": 200, "notes": "2 Fargate tasks 1 vCPU/2GB (patient API + doctor API)" },
+          { "category": "database", "low": 130, "high": 220, "notes": "RDS db.t4g.large Multi-AZ, 100GB encrypted storage" },
+          { "category": "storage", "low": 20, "high": 50, "notes": "S3 medical records + Object Lock + KMS" },
+          { "category": "security", "low": 30, "high": 60, "notes": "WAF + KMS CMK API calls + CloudTrail Lake ingestion" },
+          { "category": "networking", "low": 20, "high": 40, "notes": "ALB + CloudFront + PrivateLink for AWS services" },
+          { "category": "auth", "low": 10, "high": 10, "notes": "Cognito MAU (20k) + advanced security features" }
+        ],
+        "assumptions": [
+          "2 always-on Fargate tasks for high availability",
+          "RDS Multi-AZ mandatory to satisfy HIPAA availability requirements",
+          "AWS BAA in place",
+          "CloudTrail Lake 90-day queryable retention"
+        ]
+      },
+      "operational_complexity": "medium",
+      "scalability_ceiling": "~100,000 users before RDS read replicas are needed; Fargate autoscaling handles 10x traffic spikes",
+      "security_posture": "HIPAA-eligible services only; PHI encrypted at rest (KMS CMK) and in transit (TLS 1.3); MFA enforced; immutable audit log; network isolation via VPC private subnets",
+      "time_to_deploy": "4-5 weeks (includes BAA signing and security configuration review)"
+    },
+    {
+      "id": "opt-serverless-hipaa",
+      "name": "Serverless HIPAA (Lambda + DynamoDB)",
+      "paradigm": "serverless",
+      "summary": "VPC Lambda with DynamoDB for PHI storage, all encrypted with KMS CMK. Scales to zero between usage — lowest baseline cost for episodic mobile health logging.",
+      "services": [
+        { "name": "Amazon Cognito", "role": "MFA authentication — separate user pools for patients and doctors", "category": "auth" },
+        { "name": "Amazon API Gateway (HTTP)", "role": "API entry point with resource policies limiting to Cognito-authenticated callers", "category": "integration" },
+        { "name": "AWS Lambda (VPC)", "role": "Business logic inside VPC — cannot reach internet without NAT Gateway", "category": "compute" },
+        { "name": "Amazon DynamoDB", "role": "PHI datastore — encrypted at rest with KMS CMK, point-in-time recovery enabled", "category": "database" },
+        { "name": "Amazon S3", "role": "Medical file storage — KMS encrypted, versioned, Object Lock enabled", "category": "storage" },
+        { "name": "AWS KMS (CMK)", "role": "Customer-managed encryption key for all PHI stores", "category": "security" },
+        { "name": "AWS CloudTrail", "role": "API-level audit trail for all PHI access events", "category": "monitoring" },
+        { "name": "Amazon Macie", "role": "Automated S3 PHI discovery and anomaly alerting", "category": "security" }
+      ],
+      "rationale": "Lambda at this scale (20k users, mostly mobile, episodic usage) is cheaper at baseline than always-on containers. DynamoDB with KMS and PITR satisfies HIPAA backup requirements. VPC isolation and Lambda execution roles enforce minimum necessary access per function.",
+      "tradeoffs": {
+        "pros": [
+          "Lowest baseline cost — scales to zero when no patients are actively logging",
+          "Per-function IAM roles enforce minimum necessary access at the individual function level",
+          "No servers to patch — purely managed compute and storage"
+        ],
+        "cons": [
+          "Lambda cold starts inside VPC (1-2s) are frustrating for mobile health app users",
+          "DynamoDB requires careful access pattern modeling for clinical queries (doctor seeing all patients)",
+          "NAT Gateway required for Lambda VPC outbound adds ~$30-50/month baseline",
+          "Macie adds cost for S3 PHI scanning"
+        ],
+        "best_when": "Usage is highly episodic (patients log symptoms twice a week), cost sensitivity is high, and your team is comfortable with DynamoDB access patterns."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 150,
+        "total_high": 380,
+        "breakdown": [
+          { "category": "compute", "low": 20, "high": 60, "notes": "Lambda VPC invocations (episodic mobile usage)" },
+          { "category": "database", "low": 60, "high": 150, "notes": "DynamoDB on-demand with CMK + PITR enabled" },
+          { "category": "storage", "low": 25, "high": 60, "notes": "S3 medical files + Macie scanning" },
+          { "category": "security", "low": 25, "high": 60, "notes": "KMS CMK calls + WAF + CloudTrail" },
+          { "category": "networking", "low": 10, "high": 30, "notes": "API Gateway + NAT Gateway for VPC Lambda outbound" },
+          { "category": "auth", "low": 10, "high": 20, "notes": "Cognito MAU + advanced security features" }
+        ],
+        "assumptions": [
+          "20k patients, ~30% weekly active",
+          "DynamoDB on-demand pricing",
+          "NAT Gateway required for Lambda VPC outbound API calls to AWS services"
+        ]
+      },
+      "operational_complexity": "medium",
+      "scalability_ceiling": "DynamoDB and Lambda scale effectively without limits; NAT Gateway becomes a cost bottleneck at very high throughput",
+      "security_posture": "Lambda execution roles scoped per function; VPC isolation with no internet egress; CMK on all PHI stores; PITR backup; Macie PHI detection in S3",
+      "time_to_deploy": "3-4 weeks"
+    },
+    {
+      "id": "opt-ec2-hsm",
+      "name": "EC2 + CloudHSM (Maximum Control)",
+      "paradigm": "traditional",
+      "summary": "CIS-hardened EC2 instances with AWS CloudHSM for FIPS 140-2 Level 3 cryptographic key storage. For organizations requiring hardware-level key control beyond AWS KMS.",
+      "services": [
+        { "name": "AWS WAF + Shield Standard", "role": "Layer 7 protection and DDoS mitigation", "category": "security" },
+        { "name": "Application Load Balancer", "role": "FIPS-compliant cipher suites and TLS termination", "category": "networking" },
+        { "name": "Amazon EC2 (Auto Scaling)", "role": "CIS-hardened AMIs with OSSEC HIDS, Auditd, and FIPS kernel modules", "category": "compute" },
+        { "name": "AWS CloudHSM Cluster", "role": "FIPS 140-2 Level 3 hardware key storage — cryptographic operations never leave the HSM", "category": "security" },
+        { "name": "Amazon RDS PostgreSQL Multi-AZ", "role": "PHI database, encrypted at rest", "category": "database" },
+        { "name": "Amazon S3", "role": "Medical records with KMS-backed server-side encryption", "category": "storage" },
+        { "name": "AWS CloudTrail", "role": "API audit trail for all PHI access", "category": "monitoring" }
+      ],
+      "rationale": "Some HIPAA-covered entities (hospital networks, large insurers) require FIPS 140-2 Level 3 key custody — something KMS CMK does not provide (it uses Level 2). CloudHSM gives cryptographic key material that never leaves a tamper-evident hardware device. This is regulatory overkill for a 20k-user startup but required for some enterprise BAA negotiations.",
+      "tradeoffs": {
+        "pros": [
+          "FIPS 140-2 Level 3 — highest regulatory bar for cryptographic key custody",
+          "Full OS control — OSSEC, Auditd, and custom security tooling installable",
+          "No dependency on AWS-managed key infrastructure"
+        ],
+        "cons": [
+          "CloudHSM cluster costs $1.50/hour per HSM (~$1,100/month minimum for 2-HSM HA)",
+          "Requires security engineers who understand HSM key ceremony and backup procedures",
+          "EC2 OS patching, AMI management, and security hardening are your responsibility",
+          "Highest time-to-deploy and highest operational burden of all three options",
+          "Overkill for a 20k-user startup without enterprise contracts requiring FIPS 140-3"
+        ],
+        "best_when": "An enterprise customer's BAA explicitly requires FIPS 140-2 Level 3 key custody, or you are a healthcare software vendor targeting large hospital systems."
+      },
+      "estimated_monthly_cost_usd": {
+        "total_low": 1400,
+        "total_high": 2200,
+        "breakdown": [
+          { "category": "compute", "low": 200, "high": 400, "notes": "2x EC2 m7g.large + EBS gp3 encrypted volumes" },
+          { "category": "database", "low": 150, "high": 250, "notes": "RDS db.t4g.large Multi-AZ" },
+          { "category": "security", "low": 1000, "high": 1400, "notes": "CloudHSM 2-node HA cluster ($1.50/hr × 2 × 730hrs)" },
+          { "category": "networking", "low": 30, "high": 80, "notes": "ALB + data transfer" },
+          { "category": "storage", "low": 20, "high": 70, "notes": "S3 medical records + backups" }
+        ],
+        "assumptions": [
+          "2-node CloudHSM HA cluster (minimum for production — single node has no failover)",
+          "2x m7g.large EC2 on-demand pricing",
+          "RDS Multi-AZ mandatory for HIPAA availability"
+        ]
+      },
+      "operational_complexity": "high",
+      "scalability_ceiling": "Similar to container option; EC2 ASG bounded by RDS writer capacity before sharding is needed",
+      "security_posture": "FIPS 140-2 Level 3 key custody; OS-level HIDS and audit daemon; maximum regulatory defensibility — appropriate for enterprise healthcare BAA negotiations",
+      "time_to_deploy": "8-10 weeks (includes HSM key ceremony, security hardening review, and BAA negotiation)"
+    }
+  ],
+  "recommendation": {
+    "selected_option_id": "opt-fargate-hipaa",
+    "rationale": "Fargate + RDS + KMS CMK covers every HIPAA technical safeguard without the operational overhead of EC2 or the NoSQL modeling discipline DynamoDB demands. The patient-doctor-symptom data model is relational (a doctor has many patients, a patient has many symptom logs, a report joins across both tables) — PostgreSQL handles this naturally with referential integrity and ACID transactions. KMS CMK satisfies encryption key control requirements for the vast majority of HIPAA BAAs; CloudHSM is only needed for FIPS 140-2 Level 3 requirements that rarely appear below the enterprise tier. At 20k users, Fargate's always-on baseline ($110-200/month compute) is a small price for consistent sub-200ms mobile response times versus Lambda's 1-2s VPC cold starts.",
+    "why_not_others": [
+      {
+        "option_id": "opt-serverless-hipaa",
+        "reason": "Lambda VPC cold starts (1-2 seconds) create a poor mobile UX for a health app where patients expect instant symptom logging feedback. At 20k daily-active users, the Lambda cost savings are modest relative to the UX penalty and the DynamoDB modeling complexity for doctor-spanning queries."
+      },
+      {
+        "option_id": "opt-ec2-hsm",
+        "reason": "CloudHSM adds $1,000-1,400/month for key custody that KMS CMK already satisfies for HIPAA compliance. Unless an enterprise customer's BAA explicitly requires FIPS 140-2 Level 3, this cost and complexity are unjustified. EC2 OS management also adds patching burden that Fargate removes entirely."
+      }
+    ]
+  }
+}

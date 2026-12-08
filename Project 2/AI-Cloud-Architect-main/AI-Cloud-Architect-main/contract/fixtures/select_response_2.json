@@ -1,0 +1,72 @@
+{
+  "session_id": "sess_demo_002",
+  "selected_option_id": "opt-edge-native",
+  "diagram": {
+    "title": "Edge-Native Serverless — Public FX Rate API",
+    "mermaid_source": "flowchart TB\n    Client((\"API Clients\"))\n\n    WAF[\"AWS WAF<br/>Rate Limiting\"]\n    CF[\"CloudFront CDN<br/>Edge Cache TTL 60s\"]\n    APIGW[\"API Gateway HTTP<br/>Usage Plans & Keys\"]\n    LAM[\"AWS Lambda<br/>FX Converter\"]\n    DDB[(\"DynamoDB<br/>Currency Rate Store\")]\n\n    subgraph Sync[\"Rate Sync Pipeline\"]\n        EB[\"EventBridge Scheduler<br/>Hourly Trigger\"]\n        SLAM[\"Rate Sync Lambda<br/>FX Provider Polling\"]\n    end\n\n    Client --> WAF --> CF\n    CF -->|\"Cache Miss\"| APIGW\n    APIGW --> LAM\n    LAM --> DDB\n    EB --> SLAM\n    SLAM --> DDB"
+  },
+  "analysis": {
+    "cost": {
+      "monthly_estimate_usd": {
+        "total_low": 15,
+        "total_high": 55,
+        "breakdown": [
+          { "category": "compute", "low": 5, "high": 20, "notes": "Lambda invocations + GB-seconds at 50k req/day" },
+          { "category": "database", "low": 3, "high": 10, "notes": "DynamoDB on-demand, ~170 currency pairs" },
+          { "category": "networking", "low": 5, "high": 20, "notes": "API Gateway HTTP + CloudFront data transfer" },
+          { "category": "security", "low": 2, "high": 5, "notes": "WAF web ACL + managed rules" }
+        ],
+        "assumptions": [
+          "50k requests/day, ~90% CloudFront cache hit rate",
+          "DynamoDB on-demand, ~200 rate write operations/hour",
+          "Lambda 128MB, avg 20ms execution time"
+        ]
+      },
+      "notes": [
+        "At 10x growth (500k req/day) expect $80-180/month — still well under most lean budgets",
+        "Cache hit rate is the biggest cost lever: dropping TTL from 60s to 10s triples Lambda invocations",
+        "Provisioned concurrency for Lambda (~$8-15/month) eliminates cold start variance if needed"
+      ]
+    },
+    "security": {
+      "posture": "No user data or PII involved — security scope is API integrity and abuse prevention. WAF rate limiting at CloudFront edge prevents API key stuffing. IAM-scoped Lambda roles enforce least privilege per function.",
+      "risks": [
+        {
+          "severity": "medium",
+          "description": "API key enumeration — a leaked key allows unlimited free conversions until rotated",
+          "mitigation": "Enable API Gateway usage plans with per-key throttling and quotas; automate key rotation via Secrets Manager"
+        },
+        {
+          "severity": "medium",
+          "description": "Stale rate exposure — cache TTL means rates up to 60s old are served as current",
+          "mitigation": "Document TTL in API spec; use Cache-Control headers so clients know the freshness window"
+        },
+        {
+          "severity": "low",
+          "description": "DynamoDB table accessible to any Lambda with the execution role",
+          "mitigation": "Use fine-grained IAM conditions on the DynamoDB resource ARN; separate sync Lambda from converter Lambda roles"
+        }
+      ],
+      "compliance_notes": [
+        "No PII or financial data stored — GDPR and PCI-DSS scope is minimal",
+        "If API is used by financial services clients, document data freshness SLA in terms of service",
+        "Enable CloudTrail for DynamoDB write events to track rate sync history"
+      ]
+    },
+    "scalability": {
+      "bottlenecks": [
+        "DynamoDB write throughput during hourly rate sync (170 pairs written simultaneously) — use on-demand or provision write capacity",
+        "Lambda concurrency limit (1,000 by default) — raise via support ticket before launch if 10x traffic is expected soon",
+        "CloudFront origin request rate on cache miss — mitigated by high cache hit ratio"
+      ],
+      "strategy": "Let CloudFront absorb >90% of traffic at the edge. Scale Lambda concurrency for the remaining origin requests. DynamoDB on-demand handles write spikes from the sync job without capacity planning.",
+      "mechanisms": [
+        "CloudFront edge caching eliminates most origin Lambda invocations",
+        "Lambda auto-scales concurrency per region up to account limits",
+        "DynamoDB on-demand scales reads and writes with no provisioning",
+        "API Gateway usage plan throttling prevents any single client from overwhelming the origin"
+      ],
+      "ceiling": "Effectively unlimited for reads (CloudFront + Lambda scale horizontally); DynamoDB write ceiling is 40,000 WCU/second on-demand before throttling"
+    }
+  }
+}
